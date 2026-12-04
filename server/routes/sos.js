@@ -127,14 +127,34 @@ const uploadMedia = async (file, { sniff = false } = {}) => {
 
   // Fail-OPEN: a storage blip must never lose a victim alert - log + return null so the SOS case is still created.
   try {
-    const publicUrl = await storage.upload(file, fileName);
+    let publicUrl = null;
+    let lastError = null;
+
+    // A CPU-starved instance or a cold TLS handshake to the bucket can time out
+    // on the first PUT. One retry costs a second and saves the recording; the
+    // object key is the same uuid, so a retry can never duplicate the file.
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        publicUrl = await storage.upload(file, fileName);
+      } catch (err) {
+        lastError = err;
+        publicUrl = null;
+      }
+      if (publicUrl) break;
+      if (attempt === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    }
 
     try {
       fs.unlink(file.path, () => {});
     } catch (_) {}
 
     if (!publicUrl) {
-      console.error('[sos] media upload failed (fail-open, case still created)');
+      console.error(
+        '[sos] media upload failed (fail-open, case still created)',
+        lastError && lastError.message ? lastError.message : ''
+      );
       return null;
     }
 
