@@ -183,6 +183,142 @@ router.get('/:id', async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// POST /api/admin/police-stations/import
+//
+// Bulk registry load. One shared password is hashed once and reused, because
+// bcrypt cost 12 is ~250 ms per call and a 1 300-station registry would blow
+// the request budget hashing per row. Rows are upserted on station_code so the
+// import is idempotent and never touches an existing password_hash.
+// ---------------------------------------------------------------------------
+router.post('/import', async (req, res) => {
+  const body = req.body || {};
+  const rows = Array.isArray(body.stations) ? body.stations : null;
+  if (!rows) return res.status(400).json({ error: 'stations must be an array' });
+  if (rows.length === 0) return res.status(400).json({ error: 'stations array is empty' });
+  if (rows.length > 5000) return res.status(413).json({ error: 'Too many stations in one import (max 5000)' });
+
+  const sharedPassword = typeof body.password === 'string' ? body.password : '';
+  if (sharedPassword.length < 8) {
+    return res.status(400).json({ error: 'password must be at least 8 characters' });
+  }
+
+  const accepted = [];
+  const rejected = [];
+  rows.forEach((row, index) => {
+    const { errors, values } = validatePayload(row || {}, { requirePassword: false });
+    if (errors.length) {
+      rejected.push({
+        index,
+        stationCode: row && typeof row.stationCode === 'string' ? row.stationCode : null,
+        error: errors.join('; '),
+      });
+      return;
+    }
+    accepted.push(values);
+  });
+
+  if (accepted.length === 0) {
+    return res.status(400).json({ error: 'No valid stations in payload', rejected: rejected.slice(0, 50), rejectedCount: rejected.length });
+  }
+
+  const COLUMNS = 11;
+  const CHUNK = 150;
+  let created = 0;
+  let updated = 0;
+  const failed = [];
+
+  try {
+    const passwordHash = await bcrypt.hash(sharedPassword, 12);
+
+    const insertChunk = async (chunk) => {
+      const params = [];
+      const tuples = chunk.map((values, rowIndex) => {
+        const base = rowIndex * COLUMNS;
+        params.push(
+          values.stationCode.toUpperCase(),
+          values.stationName,
+          values.district,
+          values.address,
+          values.latitude,
+          values.longitude,
+          values.contactNumber || null,
+          values.email,
+          passwordHash,
+          values.isActive === undefined ? true : values.isActive,
+          values.erssStationId || null
+        );
+        const placeholders = [];
+        for (let i = 1; i <= COLUMNS; i += 1) placeholders.push(`$${base + i}`);
+        return `(${placeholders.join(',')})`;
+      });
+
+      // (xmax = 0) is true only for a genuinely inserted tuple, false for a
+      // conflict-update, which is how created/updated stay accurate.
+      return query(
+        `INSERT INTO police_stations
+           (station_code, station_name, district, address, latitude, longitude,
+            contact_number, email, password_hash, is_active, erss_station_id)
+         VALUES ${tuples.join(',')}
+         ON CONFLICT (station_code) DO UPDATE SET
+           station_name = EXCLUDED.station_name,
+           district = EXCLUDED.district,
+           address = EXCLUDED.address,
+           latitude = EXCLUDED.latitude,
+           longitude = EXCLUDED.longitude,
+           contact_number = EXCLUDED.contact_number,
+           erss_station_id = EXCLUDED.erss_station_id,
+           updated_at = now()
+         RETURNING (xmax = 0) AS inserted`,
+        params
+      );
+    };
+
+    for (let offset = 0; offset < accepted.length; offset += CHUNK) {
+      const chunk = accepted.slice(offset, offset + CHUNK);
+      try {
+        const result = await insertChunk(chunk);
+        for (const row of result) {
+          if (row.inserted) created += 1;
+          else updated += 1;
+        }
+      } catch (error) {
+        if (error.code !== '23505') throw error;
+        // A unique violation on email (not station_code) aborts the whole
+        // chunk, so replay it row by row and record only the true conflicts.
+        for (const values of chunk) {
+          try {
+            const single = await insertChunk([values]);
+            if (single[0] && single[0].inserted) created += 1;
+            else updated += 1;
+          } catch (rowError) {
+            failed.push({
+              stationCode: values.stationCode,
+              error: rowError.code === '23505' ? 'email already used by another station' : rowError.message,
+            });
+          }
+        }
+      }
+    }
+
+    auditLog(null, null, 'STATION_IMPORT', `submitted=${rows.length} created=${created} updated=${updated} failed=${failed.length}`).catch(() => {});
+
+    return res.json({
+      message: 'Station import complete',
+      submitted: rows.length,
+      created,
+      updated,
+      rejected: rejected.slice(0, 50),
+      rejectedCount: rejected.length,
+      failed: failed.slice(0, 50),
+      failedCount: failed.length,
+    });
+  } catch (error) {
+    console.error('Admin station import error:', error);
+    return res.status(500).json({ error: 'Error importing stations' });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // POST /api/admin/police-stations
 // ---------------------------------------------------------------------------
 router.post('/', async (req, res) => {
