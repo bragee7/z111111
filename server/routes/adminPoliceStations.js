@@ -266,6 +266,10 @@ router.post('/import', async (req, res) => {
            latitude = EXCLUDED.latitude,
            longitude = EXCLUDED.longitude,
            contact_number = EXCLUDED.contact_number,
+           -- email is the station's guardian id, so a re-import is how the
+           -- login domain gets migrated. password_hash is deliberately absent:
+           -- an import can rename a station but never reset its secret.
+           email = EXCLUDED.email,
            erss_station_id = EXCLUDED.erss_station_id,
            updated_at = now()
          RETURNING (xmax = 0) AS inserted`,
