@@ -187,6 +187,17 @@ const start = async () => {
     process.exit(1);
   }
 
+  // A single bad request must cost one request, not the whole API. Without
+  // these, a rejected promise anywhere in an async handler exits the process
+  // and the service 503s for every caller until the platform restarts it.
+  // Both handlers log loudly so the fault is still visible in the Render log.
+  process.on('unhandledRejection', (reason) => {
+    console.error('[process] unhandledRejection:', (reason && (reason.stack || reason.message)) || reason);
+  });
+  process.on('uncaughtException', (error) => {
+    console.error('[process] uncaughtException:', (error && (error.stack || error.message)) || error);
+  });
+
   httpServer.listen(PORT, () => {
     console.log(`🚀 Women Safety Guardian running on http://localhost:${PORT}`);
     console.log(`🐘 Database: Postgres (Neon/Supabase)`);

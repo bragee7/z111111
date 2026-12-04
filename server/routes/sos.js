@@ -526,11 +526,12 @@ const sosIngest = (req, res, next) => {
     // media part is proof the create can run with complete input.
     if (!shadow && Object.keys(fields).length > 0) {
       created = Date.now();
-      runShadow();
+      runShadow().catch((error) => console.error('[sos] early create failed:', error.message));
     }
   });
 
   parser.on('close', async () => {
+   try {
     await Promise.all(writes);
     req.body = fields;
     req.files = files;
@@ -549,7 +550,7 @@ const sosIngest = (req, res, next) => {
     }
     if (!shadow) {
       created = Date.now();
-      runShadow();
+      runShadow().catch((error) => console.error('[sos] early create failed:', error.message));
     }
 
     const result = await shadow;
@@ -580,6 +581,16 @@ const sosIngest = (req, res, next) => {
       return res.status(500).json({ error: 'Error creating SOS case' });
     }
     return res.status(result.status).json(payload);
+   } catch (error) {
+    // An async 'close' handler that throws becomes an unhandled rejection,
+    // which exits the process. A failed upload must cost one request, not the
+    // whole API, so this catches everything and answers if nothing has yet.
+    console.error('[sos] ingest close failed:', error);
+    cleanupRequestFiles(req);
+    if (responded) return undefined;
+    responded = true;
+    return res.status(500).json({ error: 'Error creating SOS case' });
+   }
   });
 
   parser.on('error', (error) => {
