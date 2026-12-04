@@ -1,5 +1,10 @@
 const express = require('express');
 const multer = require('multer');
+// Multer parses the whole multipart body before the route handler runs, which
+// means the dashboards could not learn about an SOS until the last byte of the
+// recording had arrived. Busboy lets us create + broadcast the case as soon as
+// the text fields are in hand, then finish receiving the media.
+const Busboy = require('busboy');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -356,15 +361,213 @@ const respondWithExistingCase = async (
   };
 };
 
-router.post('/', authMiddleware, (req, res, next) => {
-  upload.fields([
-    { name: 'video', maxCount: 1 },
-    { name: 'audio', maxCount: 1 }
-  ])(req, res, (err) => {
-    if (err) return handleMulterError(err, req, res, next);
-    next();
+// ---------------------------------------------------------------------------
+// Early SOS ingest.
+//
+// The case must exist and reach both dashboards BEFORE the recording finishes
+// uploading. Multer cannot do that: it buffers the whole multipart body before
+// the handler is invoked, so a 12 MB clip delayed every alert by minutes.
+//
+// Busboy hands us the text fields first. The moment the first media part
+// begins, we run the normal create handler against a capture object instead of
+// the real response: insert, station assignment, notification rows and
+// emitNewCase all happen there, unchanged. Media is then attached to the same
+// case when the body completes, and only then does the phone receive its 201.
+// ---------------------------------------------------------------------------
+
+const EARLY_INGEST_MAX_BYTES = 200 * 1024 * 1024;
+
+const evidenceFlags = (body, files) => {
+  const videoFile = files && files.video ? files.video[0] : undefined;
+  const audioFile = files && files.audio ? files.audio[0] : undefined;
+  const hasUploadedFile = !!(videoFile || audioFile);
+  const evidenceExpected = body.evidenceExpected !== undefined
+    ? parseBool(body.evidenceExpected, hasUploadedFile)
+    : hasUploadedFile;
+  const videoExpected = body.videoExpected !== undefined
+    ? parseBool(body.videoExpected, !!videoFile)
+    : !!videoFile;
+  const audioExpected = body.audioExpected !== undefined
+    ? parseBool(body.audioExpected, !!audioFile)
+    : !!audioFile;
+  return { evidenceExpected, videoExpected, audioExpected };
+};
+
+const attachEvidenceAfterUpload = async (req, caseId, body) => {
+  const videoFile = req.files && req.files.video ? req.files.video[0] : undefined;
+  const audioFile = req.files && req.files.audio ? req.files.audio[0] : undefined;
+  if (!videoFile && !audioFile) return null;
+
+  const rows = await query('SELECT * FROM sos_cases WHERE id = $1', [caseId]);
+  const existing = rows[0];
+  if (!existing) return null;
+
+  const { evidenceExpected, videoExpected, audioExpected } = evidenceFlags(body, req.files);
+  let updated;
+  try {
+    updated = await persistEvidence(
+      existing,
+      videoFile,
+      audioFile,
+      evidenceExpected,
+      videoExpected,
+      audioExpected
+    );
+  } catch (error) {
+    if (error.code !== '42703') throw error;
+    updated = await persistEvidenceLegacy(existing, videoFile, audioFile);
+  }
+  if (!updated) return null;
+
+  emitCaseUpdated(await mapCase(updated), { stationId: updated.assigned_station_id || null });
+  return updated;
+};
+
+const sosIngest = (req, res, next) => {
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  if (!contentType.startsWith('multipart/form-data')) return next();
+
+  const dir = path.join(os.tmpdir(), 'zelda-uploads');
+  fs.mkdirSync(dir, { recursive: true });
+
+  const fields = {};
+  const files = {};
+  const writes = [];
+  const started = Date.now();
+  let fieldsAt = null;
+  let created = null;
+  let earlyError = null;
+  let shadow = null;
+
+  let parser;
+  try {
+    parser = Busboy({
+      headers: req.headers,
+      limits: { fileSize: EARLY_INGEST_MAX_BYTES, files: 2, fields: 80 },
+    });
+  } catch (error) {
+    return next(error);
+  }
+
+  const runShadow = () => {
+    if (shadow) return shadow;
+    shadow = (async () => {
+      const shadowRes = {
+        statusCode: 200,
+        body: null,
+        status(code) { this.statusCode = code; return this; },
+        json(payload) { this.body = payload; return this; },
+        send(payload) { this.body = payload; return this; },
+        setHeader() { return this; },
+        getHeader() { return undefined; },
+      };
+      const realFiles = req.files;
+      // The create pass never sees a half-written recording: evidence is
+      // attached after the body lands, so B2 can never receive a truncated file.
+      req.files = {};
+      req.body = fields;
+      try {
+        await sosCreateHandler(req, shadowRes);
+      } catch (error) {
+        console.error('[sos] early create failed:', error.message);
+        shadowRes.statusCode = 500;
+        shadowRes.body = { error: 'Error creating SOS case' };
+      } finally {
+        req.files = realFiles;
+      }
+      return { status: shadowRes.statusCode || 200, payload: shadowRes.body };
+    })();
+    return shadow;
+  };
+
+  parser.on('field', (name, value) => {
+    fields[name] = value;
+    if (fieldsAt === null) fieldsAt = Date.now();
   });
-}, async (req, res) => {
+
+  parser.on('file', (name, stream, info) => {
+    if (!/^(video|audio)\//.test(String(info.mimeType || ''))) {
+      stream.resume();
+      earlyError = earlyError || Object.assign(new Error('Only video and audio files are allowed'), { status: 400 });
+      return;
+    }
+
+    const filePath = path.join(dir, `${uuidv4()}-${Date.now()}`);
+    const file = {
+      fieldname: name,
+      originalname: info.filename || '',
+      mimetype: info.mimeType || '',
+      path: filePath,
+      size: 0,
+    };
+    if (!files[name]) files[name] = [];
+    files[name].push(file);
+    req.files = files;
+
+    const sink = fs.createWriteStream(filePath);
+    writes.push(new Promise((resolve) => {
+      sink.on('finish', resolve);
+      sink.on('error', resolve);
+    }));
+    stream.on('data', (chunk) => { file.size += chunk.length; });
+    stream.on('limit', () => {
+      earlyError = earlyError || Object.assign(new Error('Upload error: File too large'), { status: 400 });
+    });
+    stream.on('error', () => {});
+    stream.pipe(sink);
+
+    // Text fields always precede files in the clients we ship, so the first
+    // media part is proof the create can run with complete input.
+    if (!shadow && Object.keys(fields).length > 0) {
+      created = Date.now();
+      runShadow();
+    }
+  });
+
+  parser.on('close', async () => {
+    await Promise.all(writes);
+    req.body = fields;
+    req.files = files;
+
+    if (earlyError) return next(earlyError);
+    if (!shadow) {
+      created = Date.now();
+      runShadow();
+    }
+
+    const result = await shadow;
+    let payload = result.payload;
+
+    const caseId = payload && payload.case && payload.case.id;
+    if (caseId) {
+      try {
+        const updated = await attachEvidenceAfterUpload(req, caseId, fields);
+        if (updated) payload = { ...payload, case: await mapCase(updated) };
+      } catch (error) {
+        console.error('[sos] evidence attach failed (case kept):', error.message);
+      }
+    }
+
+    const now = Date.now();
+    console.log(
+      `[sos-timing] case=${caseId || 'none'} fields=${fieldsAt ? fieldsAt - started : -1}ms ` +
+      `create=${created ? created - started : -1}ms body=${now - started}ms ` +
+      `video=${(files.video && files.video[0] && files.video[0].size) || 0}B ` +
+      `audio=${(files.audio && files.audio[0] && files.audio[0].size) || 0}B`
+    );
+
+    cleanupRequestFiles(req);
+    if (!payload) {
+      return res.status(500).json({ error: 'Error creating SOS case' });
+    }
+    return res.status(result.status).json(payload);
+  });
+
+  parser.on('error', (error) => next(error));
+  req.pipe(parser);
+};
+
+const sosCreateHandler = async (req, res) => {
   try {
     if (!req.user) {
       return res.status(401).json({ error: 'User not authenticated' });
@@ -710,7 +913,9 @@ router.post('/', authMiddleware, (req, res, next) => {
     // and duplicate requests that never reached the uploader.
     cleanupRequestFiles(req);
   }
-});
+};
+
+router.post('/', authMiddleware, sosIngest, sosCreateHandler);
 
 const mapCase = async (c) => ({
   id: c.id,
