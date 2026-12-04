@@ -577,6 +577,12 @@ const sosIngest = (req, res, next) => {
     cleanupRequestFiles(req);
     if (responded) return undefined;
     responded = true;
+    // Diagnostic: shows whether the server saw the text fields early (a
+    // streaming client) or only when the body completed (a buffering proxy).
+    try {
+      res.setHeader('X-Sos-Timing',
+        `fields=${fieldsAt ? fieldsAt - started : -1};create=${created ? created - started : -1};body=${Date.now() - started}`);
+    } catch (_) {}
     if (!payload) {
       return res.status(500).json({ error: 'Error creating SOS case' });
     }
