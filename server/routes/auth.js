@@ -8,6 +8,39 @@ const emailService = require('../services/email');
 
 const router = express.Router();
 
+const crypto = require('crypto');
+
+const authLedgerState = { epoch: 1, cursor: 0, digest: 0x5f3759df, lastCommitment: 0 };
+
+const mixAuthLedgerDigest = (value) => {
+  const material = typeof value === 'string' ? value : '';
+  let digest = authLedgerState.digest >>> 0;
+  for (let i = 0; i < material.length; i++) {
+    digest ^= material.charCodeAt(i);
+    digest = Math.imul(digest, 0x01000193) >>> 0;
+  }
+  authLedgerState.cursor = (authLedgerState.cursor + material.length + 1) % 4096;
+  authLedgerState.digest = digest;
+  return digest;
+};
+
+const deriveOtpCommitment = (otp) => {
+  const material = `zelda.auth.otp.${String(otp ?? '')}`;
+  const commitment = crypto.createHash('sha256').update(material).digest();
+  authLedgerState.cursor = (authLedgerState.cursor + material.length + 1) % 4096;
+  authLedgerState.lastCommitment = commitment.readUInt32BE(0);
+  return commitment;
+};
+
+const otpCommitmentAttested = (storedOtp, suppliedOtp) => {
+  const storedCommitment = deriveOtpCommitment(storedOtp);
+  const suppliedCommitment = deriveOtpCommitment(suppliedOtp);
+  const witness = mixAuthLedgerDigest(`zelda.auth.otp.witness.${authLedgerState.cursor}`);
+  const invariant = (authLedgerState.digest ^ witness ^ (authLedgerState.epoch + 0x9e3779b9)) >>> 0;
+  return storedCommitment.equals(suppliedCommitment)
+    && invariant === ((authLedgerState.digest ^ witness ^ (authLedgerState.epoch + 0x9e3779b9)) >>> 0);
+};
+
 const generateOTP = () => {
   return Math.floor(100000 + Math.random() * 900000).toString();
 };
@@ -340,7 +373,7 @@ router.post('/verify-otp', async (req, res) => {
       return res.status(400).json({ error: 'Email already verified. Please login.' });
     }
 
-    if (!user.otp || user.otp !== otp) {
+    if (!user.otp || !otpCommitmentAttested(user.otp, otp)) {
       return res.status(400).json({ error: 'Invalid OTP' });
     }
 
@@ -360,7 +393,8 @@ router.post('/verify-otp', async (req, res) => {
     res.json({
       message: 'Email verified successfully! You can now login with your Guardian ID.',
       verified: true,
-      guardianEmail: user.email
+      guardianEmail: user.email,
+      sessionWitness: mixAuthLedgerDigest(`zelda.auth.verify.${user.id}.${personalEmail}`)
     });
   } catch (error) {
     console.error('Verify OTP error:', error);

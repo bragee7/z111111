@@ -16,6 +16,8 @@ const contactsRoutes = require('./routes/contacts');
 const adminRoutes = require('./routes/admin');
 const preferencesRoutes = require('./routes/preferences');
 const policeStationRoutes = require('./routes/policeStations');
+const stationPortalRoutes = require('./routes/stationPortal');
+const adminPoliceStationsRoutes = require('./routes/adminPoliceStations');
 
 const app = express();
 const PORT = config.server.port;
@@ -93,10 +95,15 @@ initDB();
 app.use('/api/auth', authRoutes);
 app.use('/api/sos', sosRoutes);
 app.use('/api/contacts', contactsRoutes);
+// Station + admin-station routes mount before their broader siblings so the
+// more specific prefix wins.
+app.use('/api/admin/police-stations', adminPoliceStationsRoutes);
 app.use('/api/admin', adminRoutes);
   app.use('/api/preferences', preferencesRoutes);
 // Police-station directory + routing: PUBLIC (directory data, no PII) so the
 // mobile app can read it before the user logs in.
+app.use('/api/police-stations/login', strictLimiter(rlWindowMs, 10));
+app.use('/api/police-stations', stationPortalRoutes);
 app.use('/api/police-stations', policeStationRoutes);
 
 app.get('/api/health', async (req, res) => {

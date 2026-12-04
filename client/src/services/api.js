@@ -54,8 +54,28 @@ export const sosAPI = {
   getCases: () => api.get('/sos'),
   getCase: (id) => api.get(`/sos/${id}`),
   getCaseTimeline: (id) => api.get(`/sos/${id}/timeline`),
+  getCaseNotifications: (id) => api.get(`/sos/${id}/notifications`),
+  acknowledgeCase: (id) => api.put(`/sos/${id}/acknowledge`),
   updateCase: (id, data) => api.put(`/sos/${id}`, data),
   updateLocation: (id, data) => api.put(`/sos/${id}/location`, data)
+};
+
+/**
+ * Station portal API. The station identity comes from the signed JWT, never
+ * from a path or query parameter, so these calls cannot be pointed at another
+ * station's cases.
+ */
+export const stationAPI = {
+  // Bare axios: a failed station login must not trip the user-session 401
+  // interceptor that clears localStorage and redirects.
+  login: (data) => axios.post('/api/police-stations/login', data),
+  getProfile: () => api.get('/police-stations/profile'),
+  getCases: (params = {}) => api.get('/police-stations/cases', { params }),
+  getCase: (id) => api.get(`/police-stations/cases/${id}`),
+  acknowledgeCase: (id) => api.put(`/police-stations/cases/${id}/acknowledge`),
+  updateCaseStatus: (id, data) => api.put(`/police-stations/cases/${id}/status`, data),
+  getNotifications: (id) => api.get(`/police-stations/cases/${id}/notifications`),
+  getTimeline: (id) => api.get(`/police-stations/cases/${id}/timeline`)
 };
 
 export const contactsAPI = {
@@ -85,7 +105,13 @@ export const adminAPI = {
   createContact: (data) => api.post('/admin/contacts', data),
   updateContact: (id, data) => api.put(`/admin/contacts/${id}`, data),
   deleteContact: (id) => api.delete(`/admin/contacts/${id}`),
-  getAuditLog: (params = {}) => api.get('/admin/audit-log', { params })
+  getAuditLog: (params = {}) => api.get('/admin/audit-log', { params }),
+  getPoliceStations: (params = {}) => api.get('/admin/police-stations', { params }),
+  getPoliceStation: (id) => api.get(`/admin/police-stations/${id}`),
+  createPoliceStation: (data) => api.post('/admin/police-stations', data),
+  updatePoliceStation: (id, data) => api.put(`/admin/police-stations/${id}`, data),
+  setPoliceStationStatus: (id, isActive) => api.put(`/admin/police-stations/${id}/status`, { isActive }),
+  resetPoliceStationPassword: (id, password) => api.post(`/admin/police-stations/${id}/reset-password`, { password })
 };
 
 export const getMediaUrl = (path) => {

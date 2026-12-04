@@ -26,6 +26,15 @@ const Navbar = () => {
           </Link>
 
           <div className="flex items-center space-x-4">
+            {user?.role === 'POLICE_STATION' && (
+              <Link 
+                to="/station" 
+                className="text-gray-600 hover:text-police-blue transition-colors font-medium"
+              >
+                Station Dashboard
+              </Link>
+            )}
+
             {user?.role === 'police' && (
               <Link 
                 to="/police" 
@@ -56,6 +65,12 @@ const Navbar = () => {
                   Cases
                 </Link>
                 <Link 
+                  to="/admin/stations" 
+                  className="text-gray-600 hover:text-purple-600 transition-colors font-medium"
+                >
+                  Stations
+                </Link>
+                <Link 
                   to="/admin/audit" 
                   className="text-gray-600 hover:text-purple-600 transition-colors font-medium"
                 >
@@ -64,17 +79,21 @@ const Navbar = () => {
               </>
             )}
 
-            <Link 
-              to="/profile" 
-              className="text-gray-600 hover:text-emergency-red transition-colors font-medium"
-            >
-              Profile
-            </Link>
+            {user?.role !== 'POLICE_STATION' && (
+              <Link 
+                to="/profile" 
+                className="text-gray-600 hover:text-emergency-red transition-colors font-medium"
+              >
+                Profile
+              </Link>
+            )}
 
             <div className="flex items-center space-x-3">
               <div className="text-sm text-right">
-                <p className="font-medium text-gray-800">{user?.name}</p>
-                <p className="text-xs text-gray-500 capitalize">{user?.role}</p>
+                <p className="font-medium text-gray-800">{user?.name || user?.stationName}</p>
+                <p className="text-xs text-gray-500 capitalize">
+                  {user?.role === 'POLICE_STATION' ? 'police station' : user?.role}
+                </p>
               </div>
               <button
                 onClick={handleLogout}

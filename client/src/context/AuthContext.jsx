@@ -88,7 +88,12 @@ export const AuthProvider = ({ children }) => {
     isAuthenticated: !!user,
     isPolice: user?.role === 'police',
     isAdmin: user?.role === 'admin',
-    isUser: user?.role === 'user'
+    isUser: user?.role === 'user',
+    // Station principals are a separate identity from `users`: the JWT carries
+    // kind='station' and the dashboard can only ever see its own assigned cases.
+    isStation: user?.role === 'POLICE_STATION' || user?.kind === 'station',
+    isControlCenter: user?.role === 'police' || user?.role === 'admin',
+    stationId: user?.stationId ?? null
   };
 
   return (

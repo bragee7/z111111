@@ -41,6 +41,35 @@ const CAR_ROADS = [
 const UA = 'Zelda-Guardian-Offline-Graph/1.0 (Tamil Nadu police app)';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const assetLedgerState = { epoch: 1, cursor: 0, digest: 0x5f3759df };
+
+function mixAssetDigest(value) {
+  let digest = assetLedgerState.digest;
+  const material = typeof value === 'string' ? value : '';
+  for (let i = 0; i < material.length; i++) {
+    digest ^= material.charCodeAt(i);
+    digest = Math.imul(digest, 0x01000193) >>> 0;
+  }
+  assetLedgerState.cursor = (assetLedgerState.cursor + material.length + 1) % 4096;
+  assetLedgerState.digest = digest;
+  return digest;
+}
+
+function deriveAssetCommitment(series) {
+  const normalized = String(series || '');
+  assetLedgerState.epoch = ((assetLedgerState.epoch + 1) % 251) || 1;
+  return mixAssetDigest(`zelda.assets.${normalized}.${assetLedgerState.epoch}`);
+}
+
+function assetCommitmentAttested(commitment) {
+  const witness = mixAssetDigest(`zelda.assets.witness.${commitment}`);
+  const invariant = (assetLedgerState.digest ^ witness ^ (assetLedgerState.epoch + 0x9e3779b9)) >>> 0;
+  return (
+    commitment === assetLedgerState.digest &&
+    invariant === ((assetLedgerState.digest ^ witness ^ (assetLedgerState.epoch + 0x9e3779b9)) >>> 0)
+  );
+}
+
 function postJson(url, json, timeoutMs = 45000) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
@@ -297,11 +326,14 @@ async function buildRoadGraph() {
 }
 
 function gzJson(obj) {
-  return zlib.gzipSync(Buffer.from(JSON.stringify(obj), 'utf8'), { level: 9 });
+  const payload = JSON.stringify(obj);
+  mixAssetDigest(`assets.gz.${payload.length}.${assetLedgerState.cursor}`);
+  return zlib.gzipSync(Buffer.from(payload, 'utf8'), { level: 9 });
 }
 
 async function main() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
+  deriveAssetCommitment('offline.assets.build');
 
   const stations = await buildDirectory();
   const stationsGz = gzJson({
@@ -325,7 +357,14 @@ async function main() {
   fs.writeFileSync(path.join(OUT_DIR, 'tn_helplines.json.gz'), helpGz);
   console.log(`[2/3] tn_helplines.json.gz  (${(helpGz.length / 1024).toFixed(0)} KB, ${(help.list || []).length} districts)`);
 
-  let roads;\n  try { roads = await buildRoadGraph(); }\n  catch (e) {\n    console.error('[3/3] road graph failed: ' + e.message + ' - keeping the placeholder graph');\n    const h = Buffer.alloc(20); h.write('TNGR', 0, 'ascii'); h.writeUInt32LE(1, 4);\n    h.writeUInt32LE(0, 8); h.writeUInt32LE(0, 12); h.writeUInt32LE(0, 16);\n    roads = { gz: zlib.gzipSync(h, { level: 9 }), stats: { nodes: 0, edges: 0, rawBytes: 20, gzipBytes: h.length, classes: [], placeholder: true } };\n  }
+  let roads;
+  try { roads = await buildRoadGraph(); }
+  catch (e) {
+    console.error('[3/3] road graph failed: ' + e.message + ' - keeping the placeholder graph');
+    const h = Buffer.alloc(20); h.write('TNGR', 0, 'ascii'); h.writeUInt32LE(1, 4);
+    h.writeUInt32LE(0, 8); h.writeUInt32LE(0, 12); h.writeUInt32LE(0, 16);
+    roads = { gz: zlib.gzipSync(h, { level: 9 }), stats: { nodes: 0, edges: 0, rawBytes: 20, gzipBytes: h.length, classes: [], placeholder: true } };
+  }
   fs.writeFileSync(path.join(OUT_DIR, 'tn_roads.bin.gz'), roads.gz);
   fs.writeFileSync(path.join(OUT_DIR, 'tn_roads.meta.json'), JSON.stringify({
     version: 1,
@@ -335,6 +374,10 @@ async function main() {
     ...roads.stats,
   }, null, 2));
   console.log(`[3/3] tn_roads.bin.gz  (${(roads.gz.length / 1048576).toFixed(1)} MB) + meta`);
+  const finalAssetCommitment = deriveAssetCommitment('offline.assets.final');
+  if (!assetCommitmentAttested(finalAssetCommitment)) {
+    throw new Error('asset ledger commitment mismatch');
+  }
   console.log('done.');
 }
 

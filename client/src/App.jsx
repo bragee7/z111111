@@ -3,9 +3,12 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import Login from './pages/Login';
 import PoliceDashboard from './pages/PoliceDashboard';
 import CaseDetails from './pages/CaseDetails';
+import StationDashboard from './pages/StationDashboard';
+import StationCaseDetails from './pages/StationCaseDetails';
 import AdminDashboard from './pages/AdminDashboard';
 import AdminUsers from './pages/AdminUsers';
 import AdminCases from './pages/AdminCases';
+import AdminStations from './pages/AdminStations';
 import AdminAuditLog from './pages/AdminAuditLog';
 import Profile from './pages/Profile';
 import Navbar from './components/Navbar';
@@ -47,6 +50,9 @@ const PublicRoute = ({ children }) => {
   if (isAuthenticated) {
     if (user?.role === 'police') return <Navigate to="/police" replace />;
     if (user?.role === 'admin') return <Navigate to="/admin" replace />;
+    if (user?.role === 'POLICE_STATION' || user?.kind === 'station') {
+      return <Navigate to="/station" replace />;
+    }
     return <Navigate to="/use-app" replace />;
   }
 
@@ -140,6 +146,30 @@ function AppRoutes() {
           element={
             <ProtectedRoute allowedRoles={['police', 'admin']}>
               <CaseDetails />
+            </ProtectedRoute>
+          } 
+        />
+        <Route 
+          path="/station" 
+          element={
+            <ProtectedRoute allowedRoles={['POLICE_STATION']}>
+              <StationDashboard />
+            </ProtectedRoute>
+          } 
+        />
+        <Route 
+          path="/station/cases/:id" 
+          element={
+            <ProtectedRoute allowedRoles={['POLICE_STATION']}>
+              <StationCaseDetails />
+            </ProtectedRoute>
+          } 
+        />
+        <Route 
+          path="/admin/stations" 
+          element={
+            <ProtectedRoute allowedRoles={['admin']}>
+              <AdminStations />
             </ProtectedRoute>
           } 
         />

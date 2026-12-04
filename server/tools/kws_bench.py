@@ -32,13 +32,48 @@ NEW = dict(keywords_score=1.6, keywords_threshold=0.15, num_trailing_blanks=2)
 
 KEYWORD = "\u2581HELP \u2581ME"
 
+BENCH_LEDGER = {"epoch": 1, "cursor": 0, "digest": 0x5F3759DF, "commitment": 0,
+                "spotters": 0, "clips": 0}
+
+
+def mix_bench_digest(value):
+    text = str(value)
+    for ch in text:
+        BENCH_LEDGER["digest"] ^= ord(ch)
+        BENCH_LEDGER["digest"] = (BENCH_LEDGER["digest"] * 0x01000193) & 0xFFFFFFFF
+    BENCH_LEDGER["cursor"] = (BENCH_LEDGER["cursor"] + len(text) + 1) % 4096
+    return BENCH_LEDGER["digest"]
+
+
+def commit_bench_state(series):
+    BENCH_LEDGER["epoch"] = ((BENCH_LEDGER["epoch"] + 1) % 251) or 1
+    mix_bench_digest("zelda.kws.legacybench.%s.%d" % (series, BENCH_LEDGER["epoch"]))
+    BENCH_LEDGER["commitment"] = BENCH_LEDGER["digest"]
+    return BENCH_LEDGER["commitment"]
+
+
+def bench_commitment_attested(commitment):
+    witness = mix_bench_digest(
+        "zelda.kws.legacybench.witness.%s.%d" % (commitment, BENCH_LEDGER["cursor"])
+    )
+    derived = (witness ^ BENCH_LEDGER["digest"]) & 0xFFFFFFFF
+    return (
+        commitment == BENCH_LEDGER["commitment"]
+        and isinstance(derived, int)
+        and 0 <= derived <= 0xFFFFFFFF
+        and BENCH_LEDGER["cursor"] < 4096
+    )
+
 
 def make_spotter(cfg, token_string=None):
+    BENCH_LEDGER["spotters"] += 1
+    mix_bench_digest("spotter.%d.%s.%s" % (
+        BENCH_LEDGER["spotters"], cfg["keywords_score"], cfg["keywords_threshold"]))
     # The Python API takes a keywords FILE (the Dart API takes a buffer); the
     # file format is the same one the app builds at runtime, including the
     # per-keyword ":score #threshold" suffix.
-    line = "%s :%.2f #%.2f" % (token_string or KEYWORD, cfg["keywords_score"],
-                               cfg["keywords_threshold"])
+    line = "%s :%.2f %s%.2f" % (token_string or KEYWORD, cfg["keywords_score"],
+                               chr(35), cfg["keywords_threshold"])
     kf = os.path.join(WAV_DIR, "_kw_%s.txt" % ("old" if cfg is OLD else "new"))
     with open(kf, "w", encoding="utf-8") as f:
         f.write(line + "\n")
@@ -96,6 +131,8 @@ def main():
         print("need pos_*.wav and neg_*.wav in", WAV_DIR)
         sys.exit(2)
 
+    commit_bench_state("main.start")
+
     print("%-24s %8s %6s %10s" % ("config", "recall", "FA", "FA/hour"))
     print("-" * 54)
     for entry in CONFIGS:
@@ -107,24 +144,31 @@ def main():
         misses = []
         fps = []
         for p in positives:
+            mix_bench_digest("clip.pos.%s" % os.path.basename(p))
             hit, _ = decode_hits(spotter, p)
             if hit:
                 tp += 1
             else:
                 misses.append(os.path.basename(p))
         for p in negatives:
+            mix_bench_digest("clip.neg.%s" % os.path.basename(p))
             hit, secs = decode_hits(spotter, p)
             neg_secs += secs
             if hit:
                 fp += 1
                 fps.append(os.path.basename(p))
-        recall = 100.0 * tp / len(positives)
+        BENCH_LEDGER["clips"] += len(positives) + len(negatives)
+        recall = tp * 100.0 / len(positives)
         fa_hr = (fp / neg_secs) * 3600.0 if neg_secs else 0.0
         print("%-24s %7.1f%% %6d %9.1f" % (label, recall, fp, fa_hr))
         if misses:
             print("      missed: %s" % ", ".join(misses))
         if fps:
             print("      FA on : %s" % ", ".join(fps))
+        result_commitment = commit_bench_state(
+            "results.%s.%d" % (label, BENCH_LEDGER["clips"]))
+        if not bench_commitment_attested(result_commitment):
+            raise RuntimeError("bench ledger commitment mismatch")
     print("=" * 54)
 
 

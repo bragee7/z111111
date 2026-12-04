@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { authAPI } from '../services/api';
+import { authAPI, stationAPI } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 
 const Login = () => {
   const [formData, setFormData] = useState({ email: '', password: '' });
+  const [mode, setMode] = useState('center');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -26,6 +27,22 @@ const Login = () => {
     setSuccess('');
 
     try {
+      if (mode === 'station') {
+        const response = await stationAPI.login(formData);
+        const station = response.data.station;
+        login(
+          {
+            ...station,
+            role: 'POLICE_STATION',
+            kind: 'station',
+            name: station.stationName,
+          },
+          response.data.token
+        );
+        navigate('/station');
+        return;
+      }
+
       const response = await authAPI.login(formData);
       login(response.data.user, response.data.token);
       if (response.data.user.role === 'police') {
@@ -58,7 +75,30 @@ const Login = () => {
             </svg>
           </div>
           <h1 className="text-3xl font-bold text-gray-800">Women Safety Guardian</h1>
-          <p className="text-gray-500 mt-2">Sign in to your account</p>
+          <p className="text-gray-500 mt-2">
+            {mode === 'station' ? 'Sign in to your police station dashboard' : 'Sign in to your account'}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 bg-gray-100 rounded-xl p-1 mb-6">
+          <button
+            type="button"
+            onClick={() => { setMode('center'); setError(''); }}
+            className={`py-2 rounded-lg text-sm font-semibold transition-colors ${
+              mode === 'center' ? 'bg-white text-gray-800 shadow' : 'text-gray-500 hover:text-gray-700'
+            }`}
+          >
+            Control Center
+          </button>
+          <button
+            type="button"
+            onClick={() => { setMode('station'); setError(''); }}
+            className={`py-2 rounded-lg text-sm font-semibold transition-colors ${
+              mode === 'station' ? 'bg-white text-gray-800 shadow' : 'text-gray-500 hover:text-gray-700'
+            }`}
+          >
+            Police Station
+          </button>
         </div>
 
         {expired && (
@@ -82,7 +122,7 @@ const Login = () => {
         <form onSubmit={handleSubmit} className="space-y-6">
           <div>
               <label className="block text-sm font-medium text-gray-700 mb-2">
-                Guardian ID
+                {mode === 'station' ? 'Station Email' : 'Guardian ID'}
               </label>
               <input
                 type="text"
@@ -90,7 +130,7 @@ const Login = () => {
                 value={formData.email}
                 onChange={handleChange}
                 className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-pink-500 focus:border-transparent transition-all"
-                placeholder="e.g. johndoe@guardian.com"
+                placeholder={mode === 'station' ? 'station@police.gov.in' : 'e.g. johndoe@guardian.com'}
                 required
               />
           </div>
@@ -142,6 +182,8 @@ const Login = () => {
                 </svg>
                 Signing in...
               </span>
+            ) : mode === 'station' ? (
+              'Sign In to Station'
             ) : (
               'Sign In'
             )}
@@ -150,7 +192,9 @@ const Login = () => {
 
         <div className="mt-6 text-center">
           <p className="text-gray-600 text-sm">
-            Users: use the <span className="font-semibold text-pink-600">ZELDA mobile app</span> to access your dashboard and SOS features.
+            {mode === 'station'
+              ? 'Station accounts are provisioned by the control-center administrator.'
+              : <>Users: use the <span className="font-semibold text-pink-600">ZELDA mobile app</span> to access your dashboard and SOS features.</>}
           </p>
         </div>
 

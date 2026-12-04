@@ -4,6 +4,7 @@ import { sosAPI, getMediaUrl } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { buildWhatsAppLink } from '../utils/share';
 import MapView, { policeStationIcon } from '../components/MapView';
+import { connectSocket, disconnectSocket, acknowledgeCaseReceived } from '../services/socket';
 
 const CaseDetails = () => {
   const { id } = useParams();
@@ -21,8 +22,12 @@ const CaseDetails = () => {
   const [closureReason, setClosureReason] = useState('');
   const [customReason, setCustomReason] = useState('');
   const [timeline, setTimeline] = useState([]);
+  const [notifications, setNotifications] = useState([]);
+  const [acking, setAcking] = useState(false);
   const videoRef = useRef(null);
   const audioRef = useRef(null);
+  const caseIdRef = useRef(id);
+  caseIdRef.current = id;
 
   useEffect(() => {
     fetchCase();
@@ -34,15 +39,68 @@ const CaseDetails = () => {
       .catch(() => setTimeline([]));
   }, [id]);
 
+  // Live updates: the control center socket receives every case event. The
+  // delivery ledger is only marked after this client confirms the event.
+  useEffect(() => {
+    const token = localStorage.getItem('token');
+    const socket = connectSocket(token);
+    if (!socket) return undefined;
+
+    const refresh = (payload) => {
+      if (payload?.id && String(payload.id) !== String(caseIdRef.current)) return;
+      fetchCase();
+    };
+    const onNewCase = (payload) => {
+      acknowledgeCaseReceived(payload?.sosId || payload?.id);
+      refresh(payload);
+    };
+
+    socket.on('new_case', onNewCase);
+    socket.on('case_updated', refresh);
+    socket.on('case_acknowledged', refresh);
+    socket.on('case_status_changed', refresh);
+    socket.on('location_updated', refresh);
+    socket.on('sos_assignment_updated', refresh);
+
+    return () => {
+      socket.off('new_case', onNewCase);
+      socket.off('case_updated', refresh);
+      socket.off('case_acknowledged', refresh);
+      socket.off('case_status_changed', refresh);
+      socket.off('location_updated', refresh);
+      socket.off('sos_assignment_updated', refresh);
+      disconnectSocket();
+    };
+  }, []);
+
   const fetchCase = async () => {
     try {
       const response = await sosAPI.getCase(id);
       setCaseData(response.data.case);
+      setNotifications(response.data.notifications || []);
       setNotes(response.data.case.notes || '');
       setLoading(false);
     } catch (err) {
       setError('Failed to load case details');
       setLoading(false);
+    }
+  };
+
+  const controlCenterNotification = notifications.find(n => n.destination_type === 'CONTROL_CENTER');
+  const stationNotification = notifications.find(n => n.destination_type === 'POLICE_STATION');
+
+  const acknowledgeAtControlCenter = async () => {
+    setAcking(true);
+    try {
+      const response = await sosAPI.acknowledgeCase(id);
+      if (response.data.case) setCaseData(response.data.case);
+      if (response.data.notifications) setNotifications(response.data.notifications);
+      acknowledgeCaseReceived(id);
+      await fetchCase();
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to acknowledge case');
+    } finally {
+      setAcking(false);
     }
   };
 
@@ -369,6 +427,97 @@ const CaseDetails = () => {
                     <p className="text-gray-500">No audio available</p>
                   </div>
                 )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-gray-800 rounded-2xl p-6 mb-6">
+          <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+            <div>
+              <h2 className="text-xl font-bold text-white">Station Assignment</h2>
+              <p className="text-gray-400 text-sm mt-1">
+                Delivery and acknowledgement are tracked independently for the control center and the assigned station.
+              </p>
+            </div>
+            {controlCenterNotification?.acknowledged_at ? (
+              <span className="px-3 py-1 rounded-full text-xs font-semibold bg-green-900 text-green-200">
+                CONTROL CENTER ACKED
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={acknowledgeAtControlCenter}
+                disabled={acking}
+                className="bg-amber-600 hover:bg-amber-700 disabled:bg-gray-600 text-white px-5 py-2 rounded-lg font-semibold text-sm"
+              >
+                {acking ? 'Acknowledging…' : 'Acknowledge at Control Center'}
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+            <div className="bg-gray-900 rounded-xl p-4 space-y-2">
+              <p className="text-gray-400 text-xs uppercase tracking-wider">Assigned station</p>
+              {caseData.assignmentStatus === 'assigned' && (caseData.assignedStationName || caseData.assignedStationId) ? (
+                <>
+                  <p className="text-white font-semibold">{caseData.assignedStationName || 'Registered station'}</p>
+                  <p className="text-gray-400 text-xs">
+                    {caseData.assignedStationCode ? `${caseData.assignedStationCode} · ` : ''}Station ID {caseData.assignedStationId}
+                  </p>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <span className="bg-blue-950 text-blue-200 px-2 py-1 rounded-full text-[11px] font-semibold">
+                      {caseData.assignedDistanceM != null
+                        ? (caseData.assignedDistanceM >= 1000
+                          ? `${(caseData.assignedDistanceM / 1000).toFixed(1)} km away`
+                          : `${caseData.assignedDistanceM} m away`)
+                        : 'distance unavailable'}
+                    </span>
+                    <span className="bg-gray-700 text-gray-200 px-2 py-1 rounded-full text-[11px]">
+                      Assigned {caseData.assignedAt ? new Date(caseData.assignedAt).toLocaleString() : '—'}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <p className="text-amber-300 text-sm">
+                  No registered station assigned. This case was delivered to the control center only.
+                </p>
+              )}
+            </div>
+
+            <div className="bg-gray-900 rounded-xl p-4 space-y-2">
+              <p className="text-gray-400 text-xs uppercase tracking-wider">Delivery ledger</p>
+              <div className="flex justify-between gap-3">
+                <span className="text-gray-400">Control center delivery</span>
+                <span className="text-white font-semibold">
+                  {controlCenterNotification?.delivery_status || 'PENDING'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-gray-400">Control center ack</span>
+                <span className={controlCenterNotification?.acknowledged_at ? 'text-green-400 font-semibold' : 'text-red-300 font-semibold'}>
+                  {controlCenterNotification?.acknowledged_at ? 'YES' : 'NO'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-gray-400">Station delivery</span>
+                <span className="text-white font-semibold">
+                  {stationNotification?.delivery_status || caseData.stationDeliveryStatus || (caseData.assignmentStatus === 'assigned' ? 'PENDING' : 'N/A')}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-gray-400">Station ack</span>
+                <span className={(stationNotification?.acknowledged_at || caseData.stationAcknowledgedAt) ? 'text-green-400 font-semibold' : 'text-red-300 font-semibold'}>
+                  {(stationNotification?.acknowledged_at || caseData.stationAcknowledgedAt) ? 'YES' : 'NO'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-gray-400">Station case status</span>
+                <span className="text-white font-semibold">{caseData.stationStatus || 'NEW'}</span>
+              </div>
+              <div className="flex justify-between gap-3">
+                <span className="text-gray-400">Last location update</span>
+                <span className="text-white text-right">{caseData.lastLocationAt ? new Date(caseData.lastLocationAt).toLocaleString() : '—'}</span>
               </div>
             </div>
           </div>

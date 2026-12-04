@@ -4,6 +4,7 @@ import { sosAPI } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import MapView, { policeStationIcon } from '../components/MapView';
 import { useEmergencyAlert } from '../hooks/useEmergencyAlert';
+import { connectSocket, disconnectSocket, acknowledgeCaseReceived } from '../services/socket';
 
 const PoliceDashboard = () => {
   const { user } = useAuth();
@@ -46,6 +47,37 @@ const PoliceDashboard = () => {
     fetchCases();
     const interval = setInterval(fetchCases, 10000);
     return () => clearInterval(interval);
+  }, [fetchCases]);
+
+  // Control-center live channel. Polling above stays as the fallback when the
+  // socket cannot connect.
+  useEffect(() => {
+    const token = localStorage.getItem('token');
+    const socket = connectSocket(token);
+    if (!socket) return undefined;
+
+    const refresh = () => fetchCases();
+    const onNewCase = (payload) => {
+      acknowledgeCaseReceived(payload?.sosId || payload?.id);
+      refresh();
+    };
+
+    socket.on('new_case', onNewCase);
+    socket.on('case_updated', refresh);
+    socket.on('case_acknowledged', refresh);
+    socket.on('case_status_changed', refresh);
+    socket.on('location_updated', refresh);
+    socket.on('sos_assignment_updated', refresh);
+
+    return () => {
+      socket.off('new_case', onNewCase);
+      socket.off('case_updated', refresh);
+      socket.off('case_acknowledged', refresh);
+      socket.off('case_status_changed', refresh);
+      socket.off('location_updated', refresh);
+      socket.off('sos_assignment_updated', refresh);
+      disconnectSocket();
+    };
   }, [fetchCases]);
 
   const formatDate = (timestamp) => {
@@ -321,6 +353,43 @@ const PoliceDashboard = () => {
                       <span>🏛 {caseItem.nearestPoliceStationName}{caseItem.nearestPoliceStationDistanceM != null ? ` \u00B7 ${caseItem.nearestPoliceStationDistanceM >= 1000 ? (caseItem.nearestPoliceStationDistanceM/1000).toFixed(1) + ' km' : caseItem.nearestPoliceStationDistanceM + ' m'} away` : ''}</span>
                     </div>
                   )}
+
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+                    {caseItem.assignmentStatus === 'assigned' && caseItem.assignedStationName ? (
+                      <>
+                        <span className="bg-blue-950 text-blue-200 px-2 py-1 rounded-full font-semibold">
+                          🏛 {caseItem.assignedStationName}
+                          {caseItem.assignedStationCode ? ` (${caseItem.assignedStationCode})` : ''}
+                          {caseItem.assignedDistanceM != null
+                            ? ` · ${caseItem.assignedDistanceM >= 1000
+                              ? `${(caseItem.assignedDistanceM / 1000).toFixed(1)} km`
+                              : `${caseItem.assignedDistanceM} m`}`
+                            : ''}
+                        </span>
+                        <span className="bg-gray-700 text-gray-200 px-2 py-1 rounded-full">
+                          Station case: {caseItem.stationStatus || 'NEW'}
+                        </span>
+                        <span className={`px-2 py-1 rounded-full font-semibold ${
+                          caseItem.stationDeliveryStatus === 'DELIVERED'
+                            ? 'bg-green-900 text-green-200'
+                            : 'bg-amber-900 text-amber-200'
+                        }`}>
+                          Station delivery: {caseItem.stationDeliveryStatus || 'PENDING'}
+                        </span>
+                        <span className={`px-2 py-1 rounded-full font-semibold ${
+                          caseItem.stationAcknowledgedAt
+                            ? 'bg-green-900 text-green-200'
+                            : 'bg-red-900 text-red-200'
+                        }`}>
+                          Station ack: {caseItem.stationAcknowledgedAt ? 'YES' : 'NO'}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="bg-amber-950 text-amber-200 px-2 py-1 rounded-full font-semibold">
+                        No registered station assigned — control center only
+                      </span>
+                    )}
+                  </div>
                 </Link>
               ))}
             </div>

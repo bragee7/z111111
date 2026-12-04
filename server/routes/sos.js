@@ -8,9 +8,18 @@ const { v4: uuidv4 } = require('uuid');
 const { authMiddleware } = require('../middleware/auth');
 const { query, auditLog } = require('../db');
 const storage = require('../storage');
-const { emitNewCase, emitCaseUpdated } = require('../socket');
+const {
+  emitNewCase,
+  emitCaseUpdated,
+  emitLocationUpdated,
+  emitCaseAcknowledged,
+  emitCaseStatusChanged,
+  emitAssignmentUpdated,
+} = require('../socket');
 const emailService = require('../services/email');
 const { findNearestPoliceStation } = require('../services/policeStationService');
+const { findNearestRegisteredStation } = require('../services/registeredStationService');
+const notifications = require('../services/notificationService');
 
 const router = express.Router();
 
@@ -580,9 +589,65 @@ router.post('/', authMiddleware, (req, res, next) => {
         : `SOS alert created by user ${req.user.email}`
     );
 
-    // Emit immediately so the dashboard receives the emergency even while a
-    // large video is still uploading.
-    emitNewCase(await mapCase(insertedCase));
+    // ------------------------------------------------
+    // Dual-destination dispatch (fail-open): the SOS
+    // exists at this point and must never be lost to a
+    // station lookup or notification error.
+    // ------------------------------------------------
+    let assignment = {
+      status: 'unassigned',
+      reason: 'lookup_not_attempted',
+      station: null,
+      distance_m: null,
+    };
+
+    try {
+      assignment = await findNearestRegisteredStation(latValue, lngValue);
+    } catch (stationError) {
+      console.warn('[sos] registered station lookup failed:', stationError.message);
+      assignment = {
+        status: 'unassigned',
+        reason: 'lookup_failed',
+        station: null,
+        distance_m: null,
+      };
+    }
+
+    let assignedStationId = null;
+    try {
+      if (assignment.status === 'assigned' && assignment.station) {
+        assignedStationId = assignment.station.id;
+        await query(
+          `UPDATE sos_cases
+              SET assigned_station_id = $1,
+                  assignment_status = 'assigned',
+                  assigned_at = now(),
+                  assigned_distance_m = $2,
+                  updated_at = now()
+            WHERE id = $3`,
+          [assignedStationId, assignment.distance_m ?? null, insertId]
+        );
+
+        const refreshed = await query('SELECT * FROM sos_cases WHERE id = $1', [insertId]);
+        if (refreshed[0]) Object.assign(insertedCase, refreshed[0]);
+        insertedCase.assigned_station_name = assignment.station.stationName;
+        insertedCase.assigned_station_code = assignment.station.stationCode;
+      }
+
+      await notifications.ensureNotifications(insertId, assignedStationId);
+    } catch (dispatchError) {
+      // Keep the case; the notification sweep will retry station delivery.
+      console.warn('[sos] dual dispatch persistence failed:', dispatchError.message);
+      try {
+        await notifications.ensureNotifications(insertId, assignedStationId);
+      } catch (notificationError) {
+        console.warn('[sos] notification row creation failed:', notificationError.message);
+      }
+    }
+
+    // Emit immediately so both dashboards receive the emergency even while a
+    // large video is still uploading. DB rows remain the source of truth.
+    emitNewCase(await mapCase(insertedCase), { stationId: assignedStationId });
 
     const completedCase = legacyInsert
       ? await persistEvidenceLegacy(insertedCase, videoFile, audioFile)
@@ -595,8 +660,12 @@ router.post('/', authMiddleware, (req, res, next) => {
           audioExpected
         );
     const mappedCase = await mapCase(completedCase);
+    if (assignment.status === 'assigned' && assignment.station) {
+      mappedCase.assignedStationName = assignment.station.stationName;
+      mappedCase.assignedStationCode = assignment.station.stationCode;
+    }
 
-    emitCaseUpdated(mappedCase);
+    emitCaseUpdated(mappedCase, { stationId: assignedStationId });
 
     // Notify on the first insert only. Even an offline case whose evidence
     // upload failed must reach the police email channel; the dashboard still
@@ -626,6 +695,12 @@ router.post('/', authMiddleware, (req, res, next) => {
       message: 'SOS case created successfully',
       duplicate: false,
       case: mappedCase,
+      assignment: {
+        status: assignment.status,
+        reason: assignment.reason || null,
+        station: assignment.station || null,
+        distanceM: assignment.distance_m ?? null,
+      },
     });
   } catch (error) {
     console.error('Create case error:', error);
@@ -674,16 +749,52 @@ const mapCase = async (c) => ({
   nearestPoliceStationOsmId: c.nearest_police_station_osm_id ?? null,
   nearestPoliceStationOsmType: c.nearest_police_station_osm_type ?? null,
   nearestPoliceStationFetchedAt: c.nearest_police_station_fetched_at ?? null,
+  assignedStationId: c.assigned_station_id ?? null,
+  assignedStationName: c.assigned_station_name ?? null,
+  assignedStationCode: c.assigned_station_code ?? null,
+  assignmentStatus: c.assignment_status || 'unassigned',
+  assignedAt: c.assigned_at ?? null,
+  assignedDistanceM: c.assigned_distance_m ?? null,
+  stationStatus: c.station_status || 'NEW',
+  stationAcknowledgedAt: c.station_acknowledged_at ?? null,
+  lastLocationAt: c.last_location_at ?? null,
+  // Per-destination delivery ledger. Present only when the query joined
+  // sos_notifications (control-center list/detail); null means "not loaded".
+  stationDeliveryStatus: c.station_delivery_status ?? null,
+  stationDeliveryAcknowledgedAt: c.station_delivery_acknowledged_at ?? null,
 });
 
 router.get('/', authMiddleware, async (req, res) => {
   try {
     let cases;
 
+    const stationJoin = `
+      LEFT JOIN sos_notifications sn
+        ON sn.sos_id = c.id
+       AND sn.destination_type = 'POLICE_STATION'
+       AND sn.destination_id = c.assigned_station_id`;
+    const stationColumns = `,
+        sn.delivery_status AS station_delivery_status,
+        sn.acknowledged_at AS station_delivery_acknowledged_at`;
+
     if (req.user.role === 'police' || req.user.role === 'admin') {
-      cases = await query('SELECT * FROM sos_cases ORDER BY created_at DESC');
+      cases = await query(
+        `SELECT c.*, s.station_name AS assigned_station_name, s.station_code AS assigned_station_code${stationColumns}
+           FROM sos_cases c
+           LEFT JOIN police_stations s ON s.id = c.assigned_station_id
+           ${stationJoin}
+          ORDER BY c.created_at DESC`
+      );
     } else {
-      cases = await query('SELECT * FROM sos_cases WHERE user_id = $1 ORDER BY created_at DESC', [req.user.userId]);
+      cases = await query(
+        `SELECT c.*, s.station_name AS assigned_station_name, s.station_code AS assigned_station_code${stationColumns}
+           FROM sos_cases c
+           LEFT JOIN police_stations s ON s.id = c.assigned_station_id
+           ${stationJoin}
+          WHERE c.user_id = $1
+          ORDER BY c.created_at DESC`,
+        [req.user.userId]
+      );
     }
 
     res.json({ cases: await Promise.all(cases.map(mapCase)) });
@@ -722,7 +833,19 @@ router.get('/test-email', authMiddleware, async (req, res) => {
 
 router.get('/:id', authMiddleware, async (req, res) => {
   try {
-    const cases = await query('SELECT * FROM sos_cases WHERE id = $1', [req.params.id]);
+    const cases = await query(
+      `SELECT c.*, s.station_name AS assigned_station_name, s.station_code AS assigned_station_code,
+              sn.delivery_status AS station_delivery_status,
+              sn.acknowledged_at AS station_delivery_acknowledged_at
+         FROM sos_cases c
+         LEFT JOIN police_stations s ON s.id = c.assigned_station_id
+         LEFT JOIN sos_notifications sn
+           ON sn.sos_id = c.id
+          AND sn.destination_type = 'POLICE_STATION'
+          AND sn.destination_id = c.assigned_station_id
+        WHERE c.id = $1`,
+      [req.params.id]
+    );
     const caseData = cases[0];
 
     if (!caseData) {
@@ -733,7 +856,10 @@ router.get('/:id', authMiddleware, async (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    res.json({ case: await mapCase(caseData) });
+    const mappedCase = await mapCase(caseData);
+    const caseNotifications = await notifications.listForCase(caseData.id).catch(() => []);
+
+    res.json({ case: mappedCase, notifications: caseNotifications });
   } catch (error) {
     console.error('Get case error:', error);
     res.status(500).json({ error: 'Error fetching case' });
@@ -768,6 +894,73 @@ router.get('/:id/timeline', authMiddleware, async (req, res) => {
   } catch (error) {
     console.error('Get case timeline error:', error);
     res.status(500).json({ error: 'Error fetching case timeline' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/sos/:id/notifications — per-destination delivery + ack state
+// ---------------------------------------------------------------------------
+router.get('/:id/notifications', authMiddleware, async (req, res) => {
+  try {
+    const cases = await query('SELECT * FROM sos_cases WHERE id = $1', [req.params.id]);
+    const caseData = cases[0];
+    if (!caseData) return res.status(404).json({ error: 'Case not found' });
+
+    if (req.user.role !== 'police' && req.user.role !== 'admin' && caseData.user_id !== req.user.userId) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    const rows = await notifications.listForCase(caseData.id);
+    return res.json({ notifications: rows });
+  } catch (error) {
+    console.error('Get case notifications error:', error);
+    return res.status(500).json({ error: 'Error fetching notifications' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PUT /api/sos/:id/acknowledge — control-center acknowledgement.
+// Independent of the station's acknowledgement; neither blocks the other.
+// ---------------------------------------------------------------------------
+router.put('/:id/acknowledge', authMiddleware, async (req, res) => {
+  try {
+    if (req.user.role !== 'police' && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'Only police and admin can acknowledge at the control center' });
+    }
+
+    const cases = await query('SELECT * FROM sos_cases WHERE id = $1', [req.params.id]);
+    const caseData = cases[0];
+    if (!caseData) return res.status(404).json({ error: 'Case not found' });
+
+    await notifications.acknowledge(
+      caseData.id,
+      notifications.CONTROL_CENTER,
+      notifications.CONTROL_CENTER_ID,
+      `user:${req.user.userId}`
+    );
+
+    await query(
+      `UPDATE sos_cases SET first_response_at = COALESCE(first_response_at, now()), updated_at = now() WHERE id = $1`,
+      [caseData.id]
+    ).catch(() => {});
+
+    const refreshed = await query(
+      `SELECT c.*, s.station_name AS assigned_station_name, s.station_code AS assigned_station_code
+         FROM sos_cases c
+         LEFT JOIN police_stations s ON s.id = c.assigned_station_id
+        WHERE c.id = $1`,
+      [caseData.id]
+    );
+    const mapped = await mapCase(refreshed[0] || caseData);
+
+    emitCaseAcknowledged(mapped, { stationId: caseData.assigned_station_id });
+    auditLog(req.user.userId, caseData.id, 'CONTROL_CENTER_ACKNOWLEDGED', `Acknowledged by ${req.user.email}`).catch(() => {});
+
+    const rows = await notifications.listForCase(caseData.id);
+    return res.json({ message: 'Case acknowledged', case: mapped, notifications: rows });
+  } catch (error) {
+    console.error('Control center acknowledge error:', error);
+    return res.status(500).json({ error: 'Error acknowledging case' });
   }
 });
 
@@ -830,11 +1023,17 @@ router.put('/:id', authMiddleware, async (req, res) => {
       [newStatus, notesUpdate, closureReasonValue, updatedAt, req.params.id]
     );
 
-    const updatedCases = await query('SELECT * FROM sos_cases WHERE id = $1', [req.params.id]);
+    const updatedCases = await query(
+      `SELECT c.*, s.station_name AS assigned_station_name, s.station_code AS assigned_station_code
+         FROM sos_cases c
+         LEFT JOIN police_stations s ON s.id = c.assigned_station_id
+        WHERE c.id = $1`,
+      [req.params.id]
+    );
 
     const mappedCase = await mapCase(updatedCases[0]);
 
-    emitCaseUpdated(mappedCase);
+    emitCaseUpdated(mappedCase, { stationId: updatedCases[0].assigned_station_id });
 
     res.json({
       message: 'Case updated successfully',
@@ -861,7 +1060,11 @@ router.put('/:id/location', authMiddleware, async (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    if (existingCase.status !== 'Pending') {
+    // A case stays live after the station acknowledges it (legacy status moves
+    // to "In Progress"). Only a resolved/closed case refuses further pings.
+    const closedLegacy = ['Resolved', 'Closed'].includes(existingCase.status);
+    const closedStation = ['RESOLVED', 'CLOSED'].includes(existingCase.station_status);
+    if (closedLegacy || closedStation) {
       return res.status(400).json({ error: 'Case is not active' });
     }
 
@@ -871,11 +1074,24 @@ router.put('/:id/location', authMiddleware, async (req, res) => {
     const updatedAt = new Date();
 
     await query(
-      'UPDATE sos_cases SET latitude = $1, longitude = $2, location_link = $3, updated_at = $4 WHERE id = $5',
+      `UPDATE sos_cases
+          SET latitude = $1, longitude = $2, location_link = $3,
+              last_location_at = now(), updated_at = $4
+        WHERE id = $5`,
       [latValue, lngValue, locValue, updatedAt, req.params.id]
     );
 
     await auditLog(req.user.userId, existingCase.id, 'LOCATION_UPDATED', `Location updated to ${latValue}, ${lngValue}`);
+
+    const refreshed = await query(
+      `SELECT c.*, s.station_name AS assigned_station_name, s.station_code AS assigned_station_code
+         FROM sos_cases c
+         LEFT JOIN police_stations s ON s.id = c.assigned_station_id
+        WHERE c.id = $1`,
+      [req.params.id]
+    );
+    const mapped = await mapCase(refreshed[0] || existingCase);
+    emitLocationUpdated(mapped, { stationId: existingCase.assigned_station_id });
 
     res.json({
       message: 'Location updated',
@@ -884,7 +1100,8 @@ router.put('/:id/location', authMiddleware, async (req, res) => {
         longitude: lngValue,
         locationLink: locValue,
         updatedAt
-      }
+      },
+      case: mapped
     });
   } catch (error) {
     console.error('Update location error:', error);
