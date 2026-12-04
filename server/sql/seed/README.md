@@ -35,6 +35,7 @@ const rows=doc.stations.map(s=>({
   address:s.address||`${s.name}, ${s.district}, Tamil Nadu, India`,
   latitude:s.lat, longitude:s.lng,
   contactNumber:s.phone||null, erssStationId:String(s.id),
+  email:`tn${s.id}@guardian.com`,
 }));
 (async()=>{
   const {token}=await (await fetch(process.env.API+"/api/auth/login",{method:"POST",
@@ -54,5 +55,9 @@ station gets the shared password `Station@2026`; reset individually with
 `POST /api/admin/police-stations/:id/reset-password`.
 
 Re-importing is the supported way to refresh coordinates — the upsert updates
-`station_name, district, address, latitude, longitude, contact_number,
+`station_name, district, address, latitude, longitude, contact_number, email,
 erss_station_id, updated_at` and never touches an existing `password_hash`.
+
+`email` is the station's guardian id (`tn<erssId>@guardian.com`), so a re-import
+with a new domain is how the station login domain is migrated. The password is
+carried separately and is only set when a row is first inserted.
