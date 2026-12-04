@@ -438,6 +438,12 @@ const sosIngest = (req, res, next) => {
   let created = null;
   let earlyError = null;
   let shadow = null;
+  let responded = false;
+
+  // A rejected upload leaves the client still writing. Without this listener
+  // the aborted request emits 'error' on the raw socket with nothing attached,
+  // which takes the whole process down instead of returning 400.
+  req.on('error', () => {});
 
   let parser;
   try {
@@ -529,7 +535,18 @@ const sosIngest = (req, res, next) => {
     req.body = fields;
     req.files = files;
 
-    if (earlyError) return next(earlyError);
+    if (earlyError) {
+      // Answer here, never through next(). Express would hand the error to
+      // finalhandler, which destroys the socket while the client is still
+      // writing; that leaves the raw request erroring with no listener and
+      // takes the process down with it.
+      cleanupRequestFiles(req);
+      if (responded) return undefined;
+      responded = true;
+      return res
+        .status(earlyError.status || 400)
+        .json({ error: earlyError.message || 'Upload rejected' });
+    }
     if (!shadow) {
       created = Date.now();
       runShadow();
@@ -557,13 +574,20 @@ const sosIngest = (req, res, next) => {
     );
 
     cleanupRequestFiles(req);
+    if (responded) return undefined;
+    responded = true;
     if (!payload) {
       return res.status(500).json({ error: 'Error creating SOS case' });
     }
     return res.status(result.status).json(payload);
   });
 
-  parser.on('error', (error) => next(error));
+  parser.on('error', (error) => {
+    if (responded) return;
+    responded = true;
+    cleanupRequestFiles(req);
+    res.status(400).json({ error: 'Upload error: ' + (error.message || 'malformed request') });
+  });
   req.pipe(parser);
 };
 
