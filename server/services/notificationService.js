@@ -73,6 +73,36 @@ async function markDelivered(sosId, destinationType, destinationId) {
   return rows[0] || null;
 }
 
+/**
+ * Mark a batch of cases delivered to one destination, used when a client reads
+ * them over REST instead of receiving the socket event. The `delivery_status`
+ * guard keeps a polling dashboard from rewriting the same row every cycle, so
+ * `attempts` stays a count of real attempts rather than page loads.
+ */
+async function markDeliveredBatch(sosIds, destinationType, destinationId) {
+  const ids = (Array.isArray(sosIds) ? sosIds : [])
+    .map((id) => Number(id))
+    .filter((id) => Number.isInteger(id) && id > 0);
+  if (ids.length === 0) return [];
+
+  const dest = normalizeDestination(destinationType, destinationId);
+  return query(
+    `UPDATE sos_notifications
+        SET delivery_status = 'DELIVERED',
+            delivered_at = COALESCE(delivered_at, now()),
+            attempts = attempts + 1,
+            last_attempt_at = now(),
+            last_error = NULL,
+            updated_at = now()
+      WHERE sos_id = ANY($1::int[])
+        AND destination_type = $2
+        AND destination_id = $3
+        AND delivery_status <> 'DELIVERED'
+      RETURNING *`,
+    [ids, dest.type, dest.id]
+  );
+}
+
 /** Record a failed delivery attempt without losing PENDING state. */
 async function markFailed(sosId, destinationType, destinationId, error) {
   const dest = normalizeDestination(destinationType, destinationId);
@@ -157,6 +187,7 @@ module.exports = {
   CONTROL_CENTER_ID,
   ensureNotifications,
   markDelivered,
+  markDeliveredBatch,
   markFailed,
   acknowledge,
   listForCase,

@@ -216,6 +216,14 @@ router.get('/cases', stationAuth, async (req, res) => {
     });
     counts.ALL = Object.values(counts).reduce((sum, n) => sum + n, 0);
 
+    if (result.length) {
+      // A station that polls over REST has received these cases just as truly
+      // as one that got the socket event; record that before answering.
+      await notifications
+        .markDeliveredBatch(result.map((row) => row.id), notifications.POLICE_STATION, req.station.id)
+        .catch(() => {});
+    }
+
     const cases = await Promise.all(result.map(mapCase));
     return res.json({ cases, counts });
   } catch (error) {
@@ -234,6 +242,11 @@ router.get('/cases/:sosId', stationAuth, async (req, res) => {
   try {
     const row = await loadAssignedCase(sosId, req.station.id);
     if (!row) return res.status(404).json({ error: 'Case not found for this station' });
+
+    // REST read counts as delivery, same as the socket event.
+    await notifications
+      .markDeliveredBatch([sosId], notifications.POLICE_STATION, req.station.id)
+      .catch(() => {});
 
     const notificationRows = await notifications.listForCase(sosId);
     return res.json({

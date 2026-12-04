@@ -797,6 +797,16 @@ router.get('/', authMiddleware, async (req, res) => {
       );
     }
 
+    if ((req.user.role === 'police' || req.user.role === 'admin') && cases.length) {
+      await notifications
+        .markDeliveredBatch(
+          cases.map((row) => row.id),
+          notifications.CONTROL_CENTER,
+          notifications.CONTROL_CENTER_ID
+        )
+        .catch(() => {});
+    }
+
     res.json({ cases: await Promise.all(cases.map(mapCase)) });
   } catch (error) {
     console.error('Get cases error:', error);
@@ -854,6 +864,14 @@ router.get('/:id', authMiddleware, async (req, res) => {
 
     if (req.user.role !== 'police' && req.user.role !== 'admin' && caseData.user_id !== req.user.userId) {
       return res.status(403).json({ error: 'Access denied' });
+    }
+
+    // The control center reading the case over REST is a delivery event. A
+    // citizen reading their own case is not, so the role gate stays here.
+    if (req.user.role === 'police' || req.user.role === 'admin') {
+      await notifications
+        .markDeliveredBatch([caseData.id], notifications.CONTROL_CENTER, notifications.CONTROL_CENTER_ID)
+        .catch(() => {});
     }
 
     const mappedCase = await mapCase(caseData);
